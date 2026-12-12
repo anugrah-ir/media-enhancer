@@ -5,12 +5,14 @@ venv/
 __pycache__/
 *.py[cod]
 *$py.class
+*.egg-info/
 .pytest_cache/
 
 # Next.js build & runtime
 frontend/.next/
 frontend/out/
 frontend/next-env.d.ts
+*.tsbuildinfo
 
 # Environment variables
 .env
