@@ -1,0 +1,27 @@
+# Dependencies & Virtual Environments
+node_modules/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Next.js build & runtime
+frontend/.next/
+frontend/out/
+frontend/next-env.d.ts
+
+# Environment variables
+.env
+.env.local
+backend/.env
+
+# Runtime media, proxies, outputs, SQLite DB, and downloaded AI weights
+backend/data/*
+!backend/data/.gitkeep
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db
