@@ -34,23 +34,43 @@ From classic deterministic image processing algorithms to deep-learning AI model
 
 ## Roadmap
 
-- [ ] Core web application scaffolding & media upload pipeline
-- [ ] Interactive side-by-side / slider comparison viewer
-- [ ] Classical image & video enhancement engine (denoising, sharpening, color correction)
-- [ ] AI super-resolution & restoration model integration
-- [ ] Filter presets, LUT support, and custom parameter controls
-- [ ] Batch processing & queue management for large video files
+- [x] Core web application scaffolding & media upload pipeline
+- [x] Interactive side-by-side / slider comparison viewer
+- [x] Classical image & video enhancement engine (denoising, sharpening, color correction)
+- [x] AI super-resolution & restoration model integration
+- [x] Filter presets, LUT support, and custom parameter controls
+- [x] Batch processing & queue management for large video files
 
 ---
 
 ## Getting Started
 
-> _Project setup and installation instructions will be added as the application implementation progresses._
+### Prerequisites
 
-```bash
-# Clone the repository
+- **Python 3.11+**
+- **Node.js 20+**
+- **FFmpeg & ffprobe** on `PATH` for video processing (on Windows: `winget install Gyan.FFmpeg`)
+
+### Quick Start (Windows)
+
+```powershell
+# 1. Clone the repository
 git clone <repository-url>
 cd media-enhancer
+
+# 2. Backend setup
+cd backend
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+cd ..
+
+# 3. Frontend setup
+cd frontend
+npm install
+cd ..
+
+# 4. Run both backend (http://127.0.0.1:8000) and frontend (http://localhost:3000)
+.\scripts\dev.ps1
 ```
 
 ---
