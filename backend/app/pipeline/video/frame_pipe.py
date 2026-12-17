@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import subprocess
+import threading
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, IO, Optional
 
 import numpy as np
 
@@ -12,6 +13,34 @@ from app.pipeline.orchestrator import orchestrator
 from app.pipeline.video.ffmpeg_graph import _quality_to_crf
 from app.pipeline.video.probe import require_ffmpeg
 from app.schemas.pipeline import PipelineConfig
+
+
+def _start_stderr_drain(stream: Optional[IO[bytes]], max_bytes: int = 16384) -> tuple[Optional[threading.Thread], bytearray]:
+    """Drain a subprocess stderr pipe on a daemon thread to prevent OS pipe buffer deadlocks."""
+    buf = bytearray()
+    if stream is None:
+        return None, buf
+
+    def _reader() -> None:
+        try:
+            while True:
+                chunk = stream.read(4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if len(buf) > max_bytes:
+                    del buf[: len(buf) - max_bytes]
+        except Exception:
+            pass
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    t = threading.Thread(target=_reader, name="ffmpeg-stderr-drain", daemon=True)
+    t.start()
+    return t, buf
 
 
 def interpolate_frame_pair(
@@ -64,17 +93,23 @@ def run_ai_video_pipeline(
     if interp_2x and config.video.target_fps is None:
         target_fps = fps * 2.0
 
-    dec_vf = (
-        "bwdif=mode=send_frame:parity=auto:deint=interlaced"
-        if (config.restoration.deinterlace == "on" or (config.restoration.deinterlace == "auto" and interlaced))
-        else "null"
-    )
+    dec_vf_parts: list[str] = []
+    if config.restoration.deinterlace == "on" or (
+        config.restoration.deinterlace == "auto" and interlaced
+    ):
+        dec_vf_parts.append("bwdif=mode=send_frame:parity=auto:deint=interlaced")
+    if fps > 0:
+        dec_vf_parts.append(f"fps={fps:.3f}")
+    dec_vf = ",".join(dec_vf_parts) if dec_vf_parts else "null"
+
     dec_cmd = [
         ffmpeg,
         "-i",
         str(src),
         "-vf",
         dec_vf,
+        "-fps_mode",
+        "passthrough",
         "-f",
         "image2pipe",
         "-pix_fmt",
@@ -115,6 +150,7 @@ def run_ai_video_pipeline(
             "yuv420p",
             "-movflags",
             "+faststart",
+            "-nostats",
             str(dst),
         ]
     )
@@ -130,6 +166,7 @@ def run_ai_video_pipeline(
     )
     assert dec_proc.stdout is not None
     assert enc_proc.stdin is not None
+    stderr_thread, stderr_buf = _start_stderr_drain(enc_proc.stderr)
 
     prev_enhanced_u8: Optional[np.ndarray] = None
     frame_idx = 0
@@ -168,21 +205,37 @@ def run_ai_video_pipeline(
             frame_idx += 1
 
             if progress_cb is not None and total_frames > 0:
-                pct = min(0.99, frame_idx / total_frames)
+                display_total = max(total_frames, frame_idx)
+                pct = min(0.99, frame_idx / display_total)
                 progress_cb(
                     pct,
                     "ai_video_pipe",
-                    f"Processed frame {frame_idx}/{total_frames}",
+                    f"Processed frame {frame_idx}/{display_total}",
                 )
 
         enc_proc.stdin.close()
-        enc_ret = enc_proc.wait()
+        if progress_cb is not None:
+            progress_cb(0.99, "ai_video_pipe", "Finalizing encoded video...")
+
+        while True:
+            try:
+                enc_ret = enc_proc.wait(timeout=0.5)
+                break
+            except subprocess.TimeoutExpired:
+                if cancel_cb is not None and cancel_cb():
+                    enc_proc.terminate()
+                    raise InterruptedError("AI video pipeline cancelled")
+
         dec_proc.wait()
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=5.0)
         if enc_ret != 0:
-            err_txt = enc_proc.stderr.read().decode("utf-8", errors="ignore") if enc_proc.stderr else ""
+            err_txt = stderr_buf.decode("utf-8", errors="ignore")
             raise RuntimeError(f"FFmpeg encoder failed (code {enc_ret}): {err_txt[-400:]}")
     finally:
         if dec_proc.poll() is None:
             dec_proc.kill()
         if enc_proc.poll() is None:
             enc_proc.kill()
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=2.0)

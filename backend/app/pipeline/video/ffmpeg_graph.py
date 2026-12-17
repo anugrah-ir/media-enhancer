@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, IO, Optional
 
 from app.pipeline.stages.lut import LUTS_DIR, ensure_builtin_luts
 from app.pipeline.video.probe import require_ffmpeg
@@ -71,6 +72,37 @@ def build_classical_vf_chain(
     # Ensure even dimensions + yuv420p compatibility
     filters.append("pad=ceil(iw/2)*2:ceil(ih/2)*2")
     return ",".join(filters)
+
+
+def _start_text_stderr_drain(stream: Optional[IO[str]], max_chars: int = 16384) -> tuple[Optional[threading.Thread], list[str]]:
+    """Drain a text-mode subprocess stderr pipe on a daemon thread to avoid pipe buffer deadlocks."""
+    chunks: list[str] = []
+    if stream is None:
+        return None, chunks
+
+    def _reader() -> None:
+        total = 0
+        try:
+            while True:
+                chunk = stream.read(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+                while total > max_chars and len(chunks) > 1:
+                    removed = chunks.pop(0)
+                    total -= len(removed)
+        except Exception:
+            pass
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    t = threading.Thread(target=_reader, name="ffmpeg-graph-stderr-drain", daemon=True)
+    t.start()
+    return t, chunks
 
 
 def _quality_to_crf(quality: int) -> int:
@@ -151,6 +183,7 @@ def run_classical_video_pipeline(
             shell=False,
         )
         assert proc.stdout is not None
+        stderr_thread, stderr_chunks = _start_text_stderr_drain(proc.stderr)
         try:
             for line in proc.stdout:
                 if cancel_cb is not None and cancel_cb():
@@ -166,9 +199,13 @@ def run_classical_video_pipeline(
                     except ValueError:
                         pass
             ret = proc.wait()
+            if stderr_thread is not None:
+                stderr_thread.join(timeout=5.0)
             if ret != 0:
-                err_txt = proc.stderr.read() if proc.stderr else ""
+                err_txt = "".join(stderr_chunks)
                 raise RuntimeError(f"FFmpeg encode failed (code {ret}): {err_txt[-400:]}")
         finally:
             if proc.poll() is None:
                 proc.kill()
+            if stderr_thread is not None:
+                stderr_thread.join(timeout=2.0)
