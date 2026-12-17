@@ -141,7 +141,7 @@ class PipelineOrchestrator:
                 f"{media_id}:{int(is_proxy)}:{crop_key}:{stage_name}:{'-'.join(upstream_hashes)}"
             )
 
-            if use_cache and media_id is not None:
+            if use_cache and is_proxy and media_id is not None:
                 cached = self.cache.get(cache_key)
                 if cached is not None:
                     current = cached
@@ -160,7 +160,7 @@ class PipelineOrchestrator:
                 )
                 current = ensure_rgb_float32(current)
 
-            if use_cache and media_id is not None:
+            if use_cache and is_proxy and media_id is not None:
                 self.cache.put(cache_key, current)
 
             if progress_cb is not None:

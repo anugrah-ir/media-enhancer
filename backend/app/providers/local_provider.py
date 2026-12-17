@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import importlib.util
+import logging
 import math
-from typing import Callable, Optional
+from threading import Lock
+from typing import Any, Callable, Optional
 
 import cv2
 import numpy as np
@@ -11,10 +14,14 @@ import numpy as np
 from app.pipeline.stages.base import ensure_rgb_float32
 from app.providers.base import AIInferenceProvider, CancelCB, TileProgressCB
 from app.providers.device import detect_compute_device
-from app.providers.model_manager import model_manager
+from app.providers.model_manager import MODEL_REGISTRY, model_manager
 from app.schemas.pipeline import PipelineConfig
 
+logger = logging.getLogger(__name__)
 TileKernel = Callable[[np.ndarray, int], np.ndarray]
+
+_MODEL_CACHE: dict[tuple[str, str, bool], Any] = {}
+_MODEL_CACHE_LOCK = Lock()
 
 
 def _make_feather_mask(h: int, w: int, pad: int) -> np.ndarray:
@@ -128,13 +135,21 @@ class LocalModelProvider(AIInferenceProvider):
             return self._tile_size
         return detect_compute_device().recommended_tile_size
 
-    def _build_kernel(self, config: PipelineConfig) -> TileKernel:
+    @staticmethod
+    def _resolve_model_name(config: PipelineConfig) -> Optional[str]:
         model_name = config.ai.super_res_model
         if model_name != "none" and model_manager.is_downloaded(model_name):
-            # Hook for ONNX/PyTorch RRDBNet execution when weights are downloaded
-            try:
-                import importlib.util
+            return model_name
+        if config.method in ("ai", "hybrid") and model_manager.is_downloaded("realesrgan_x2"):
+            return "realesrgan_x2"
+        return None
 
+    def _build_kernel(self, config: PipelineConfig) -> tuple[TileKernel, int]:
+        model_name = self._resolve_model_name(config)
+        if model_name is not None:
+            native_scale = MODEL_REGISTRY[model_name].scale
+            # 1) Try ONNXRuntime if a converted .onnx file is present
+            try:
                 if importlib.util.find_spec("onnxruntime") is not None:
                     onnx_path = model_manager.model_path(model_name).with_suffix(".onnx")
                     if onnx_path.exists():
@@ -148,10 +163,71 @@ class LocalModelProvider(AIInferenceProvider):
                             out = sess.run(None, {input_name: inp})[0][0]
                             return ensure_rgb_float32(np.transpose(out, (1, 2, 0)))
 
-                        return onnx_kernel
-            except Exception:
-                pass
-        return _deterministic_detail_upscale_kernel
+                        return onnx_kernel, native_scale
+            except Exception as exc:
+                logger.warning("ONNX load failed for %s: %s", model_name, exc)
+
+            # 2) PyTorch RRDBNet (.pth) inference
+            try:
+                if importlib.util.find_spec("torch") is not None:
+                    pth_path = model_manager.model_path(model_name)
+                    if pth_path.exists():
+                        import torch
+                        import torch.nn.functional as F
+
+                        from app.providers.rrdbnet import load_realesrgan_model
+
+                        dev_info = detect_compute_device()
+                        device = torch.device("cuda" if dev_info.backend == "cuda" else "cpu")
+                        use_fp16 = bool(dev_info.fp16 and device.type == "cuda")
+                        cache_key = (model_name, str(device), use_fp16)
+
+                        with _MODEL_CACHE_LOCK:
+                            model = _MODEL_CACHE.get(cache_key)
+                            if model is None:
+                                model = load_realesrgan_model(
+                                    pth_path,
+                                    scale=native_scale,
+                                    device=device,
+                                    fp16=use_fp16,
+                                )
+                                _MODEL_CACHE[cache_key] = model
+
+                        def torch_kernel(tile: np.ndarray, scale: int) -> np.ndarray:
+                            h, w = tile.shape[:2]
+                            # pixel_unshuffle(2) requires even spatial dims
+                            mod_pad = 4 if native_scale == 1 else (2 if native_scale == 2 else 1)
+                            pad_h = (mod_pad - h % mod_pad) % mod_pad
+                            pad_w = (mod_pad - w % mod_pad) % mod_pad
+
+                            tensor = torch.from_numpy(
+                                np.transpose(tile, (2, 0, 1))[None, ...]
+                            ).to(device=device, dtype=torch.float16 if use_fp16 else torch.float32)
+                            if pad_h or pad_w:
+                                tensor = F.pad(tensor, (0, pad_w, 0, pad_h), mode="reflect")
+
+                            with torch.inference_mode():
+                                out = model(tensor)
+
+                            if pad_h or pad_w:
+                                out = out[:, :, : h * native_scale, : w * native_scale]
+
+                            out_np = (
+                                out[0]
+                                .detach()
+                                .float()
+                                .clamp(0.0, 1.0)
+                                .permute(1, 2, 0)
+                                .cpu()
+                                .numpy()
+                            )
+                            return ensure_rgb_float32(out_np)
+
+                        return torch_kernel, native_scale
+            except Exception as exc:
+                logger.warning("PyTorch Real-ESRGAN load failed for %s: %s", model_name, exc)
+
+        return _deterministic_detail_upscale_kernel, int(config.ai.upscale_factor)
 
     def upscale_and_restore(
         self,
@@ -162,13 +238,14 @@ class LocalModelProvider(AIInferenceProvider):
         cancel_cb: Optional[CancelCB] = None,
     ) -> np.ndarray:
         img = ensure_rgb_float32(image_rgb)
-        scale = int(config.ai.upscale_factor)
+        h, w = img.shape[:2]
+        target_scale = int(config.ai.upscale_factor)
         tile_size = self._get_tile_size()
-        kernel = self._build_kernel(config)
+        kernel, native_scale = self._build_kernel(config)
 
         ai_out = run_tiled_inference(
             img,
-            scale=scale,
+            scale=native_scale,
             tile_size=tile_size,
             tile_pad=self._tile_pad,
             tile_fn=kernel,
@@ -176,13 +253,18 @@ class LocalModelProvider(AIInferenceProvider):
             cancel_cb=cancel_cb,
         )
 
+        # Match requested target_scale when model native scale differs (e.g. 4x model -> 2x or 1x)
+        if native_scale != target_scale:
+            target_w, target_h = w * target_scale, h * target_scale
+            interp = cv2.INTER_AREA if target_scale < native_scale else cv2.INTER_LANCZOS4
+            ai_out = cv2.resize(ai_out, (target_w, target_h), interpolation=interp)
+
         # Blend with bicubic baseline according to ai.blend_opacity
         opacity = float(np.clip(config.ai.blend_opacity, 0.0, 1.0))
         if opacity < 0.999:
-            h, w = img.shape[:2]
             baseline = (
-                cv2.resize(img, (w * scale, h * scale), interpolation=cv2.INTER_CUBIC)
-                if scale > 1
+                cv2.resize(img, (w * target_scale, h * target_scale), interpolation=cv2.INTER_CUBIC)
+                if target_scale > 1
                 else img
             )
             ai_out = baseline * (1.0 - opacity) + ai_out * opacity

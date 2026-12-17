@@ -72,6 +72,15 @@ async def init_db(db_path: Optional[Path] = None) -> None:
             )
             """
         )
+        await db.execute(
+            """
+            UPDATE render_jobs
+            SET status = 'failed',
+                error = COALESCE(error, 'Render interrupted (server restarted)'),
+                message = 'Render interrupted (server restarted)'
+            WHERE status IN ('queued', 'running')
+            """
+        )
         await db.commit()
 
 

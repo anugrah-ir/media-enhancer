@@ -12,10 +12,13 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY pyproject.toml ./
-COPY app ./app
 
 RUN pip install --upgrade pip \
-    && pip install .
+    && pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision \
+    && pip install onnxruntime
+
+COPY app ./app
+RUN pip install .
 
 RUN mkdir -p /app/data/uploads /app/data/proxies /app/data/outputs /app/data/models
 

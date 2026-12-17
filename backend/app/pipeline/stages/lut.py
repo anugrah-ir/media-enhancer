@@ -66,18 +66,13 @@ def parse_cube_lut(path: Path) -> tuple[np.ndarray, int]:
     return np.ascontiguousarray(lut), size
 
 
-def apply_trilinear_lut(image: np.ndarray, lut: np.ndarray) -> np.ndarray:
-    """Vectorized trilinear interpolation of a 3D LUT on an RGB float32 [0, 1] image."""
+def _apply_trilinear_lut_chunk(chunk: np.ndarray, lut: np.ndarray) -> np.ndarray:
     size = lut.shape[0]
-    scaled = np.clip(image, 0.0, 1.0) * (size - 1)
+    scaled = np.clip(chunk, 0.0, 1.0) * (size - 1)
 
-    r_idx = np.floor(scaled[:, :, 0]).astype(np.int32)
-    g_idx = np.floor(scaled[:, :, 1]).astype(np.int32)
-    b_idx = np.floor(scaled[:, :, 2]).astype(np.int32)
-
-    r_idx = np.minimum(r_idx, size - 2)
-    g_idx = np.minimum(g_idx, size - 2)
-    b_idx = np.minimum(b_idx, size - 2)
+    r_idx = np.minimum(np.floor(scaled[:, :, 0]).astype(np.int32), size - 2)
+    g_idx = np.minimum(np.floor(scaled[:, :, 1]).astype(np.int32), size - 2)
+    b_idx = np.minimum(np.floor(scaled[:, :, 2]).astype(np.int32), size - 2)
 
     dr = (scaled[:, :, 0] - r_idx)[:, :, None]
     dg = (scaled[:, :, 1] - g_idx)[:, :, None]
@@ -102,6 +97,19 @@ def apply_trilinear_lut(image: np.ndarray, lut: np.ndarray) -> np.ndarray:
 
     out = c0 * (1.0 - db) + c1 * db
     return np.clip(out, 0.0, 1.0).astype(np.float32)
+
+
+def apply_trilinear_lut(image: np.ndarray, lut: np.ndarray, chunk_rows: int = 512) -> np.ndarray:
+    """Vectorized trilinear interpolation of a 3D LUT in row chunks to bound peak memory."""
+    h = image.shape[0]
+    if h <= chunk_rows:
+        return _apply_trilinear_lut_chunk(image, lut)
+
+    out = np.empty_like(image, dtype=np.float32)
+    for y0 in range(0, h, chunk_rows):
+        y1 = min(y0 + chunk_rows, h)
+        out[y0:y1] = _apply_trilinear_lut_chunk(image[y0:y1], lut)
+    return out
 
 
 @lru_cache(maxsize=16)
